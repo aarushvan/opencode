@@ -61,6 +61,8 @@ struct Catalog {
     targets: fuzzy::Targets<4>,
     /// The rows' provider names and IDs, for the left side of a `provider/model` search.
     providers: fuzzy::Targets<2>,
+    /// Every row's variant IDs in lowercase, so a search word that names none skips the variant search.
+    variant_words: HashSet<String>,
     /// The variant a search names for each model it lists, which Enter sets with the model.
     picked: RefCell<Vec<(Model, String)>>,
     current: Option<Model>,
@@ -88,22 +90,45 @@ const POPULAR_PROVIDERS: &[&str] = &[
 /// The tier of a search match, best first: the lowercase `search` names the
 /// row's provider (its name or ID starts with it); the title starts with it, or each of its words starts a title word;
 /// the title contains it once punctuation and spaces are dropped; any other match.
-fn tier(row: &Row, search: &str) -> u8 {
-    if [row.provider_name(), row.provider_id()].iter().any(|name| name.to_lowercase().starts_with(search)) {
+fn tier(row: &Row, search: &str, squashed: &str, lower: &mut String, squashed_title: &mut String) -> u8 {
+    let lowercased = |lower: &mut String, text: &str| {
+        lower.clear();
+        if text.is_ascii() {
+            lower.extend(text.bytes().map(|byte| char::from(byte.to_ascii_lowercase())));
+        } else {
+            lower.push_str(&text.to_lowercase());
+        }
+    };
+    lowercased(lower, row.provider_name());
+    if lower.starts_with(search) {
         return 0;
     }
-    let title = row.title.to_lowercase();
-    let words = title.split(|c: char| !c.is_alphanumeric() && c != '.').filter(|word| !word.is_empty());
-    if title.starts_with(search)
-        || search.split_whitespace().all(|part| words.clone().any(|word| word.starts_with(part)))
+    lowercased(lower, row.provider_id());
+    if lower.starts_with(search) {
+        return 0;
+    }
+    lowercased(lower, &row.title);
+    if lower.starts_with(search)
+        || search.split_whitespace().all(|part| {
+            lower
+                .split(|c: char| !c.is_alphanumeric() && c != '.')
+                .filter(|word| !word.is_empty())
+                .any(|word| word.starts_with(part))
+        })
     {
         return 1;
     }
-    let squash = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-    if squash(&title).contains(&squash(search)) {
+    squashed_title.clear();
+    squashed_title.extend(lower.chars().filter(|c| c.is_alphanumeric()));
+    if squashed_title.contains(squashed) {
         return 2;
     }
     3
+}
+
+/// `text` without punctuation and spaces, for comparing the title's words to a search.
+fn squash(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
 /// How long the list of a just-connected integration says its models are loading before it says it is empty.
@@ -392,6 +417,7 @@ impl Catalog {
             [Some(row.title.as_str()), row.category.as_deref(), ids[0], ids[1]]
         });
         let providers = fuzzy::Targets::new(&rows, |row| [Some(row.provider_name()), Some(row.provider_id())]);
+        let variant_words = rows.iter().flat_map(|row| row.variants.iter()).map(|id| id.to_ascii_lowercase()).collect();
         Self {
             connected,
             favorites: favorite_options,
@@ -399,6 +425,7 @@ impl Catalog {
             rows,
             targets,
             providers,
+            variant_words,
             picked: RefCell::default(),
             current: local.current(),
             expanded: Rc::default(),
@@ -454,6 +481,10 @@ impl Catalog {
             return None;
         }
         words.iter().enumerate().find_map(|(at, word)| {
+            // A word no row has as a variant cannot find any, and need not search the other words.
+            if !self.variant_words.contains(&word.to_ascii_lowercase()) {
+                return None;
+            }
             let rest = words.iter().enumerate().filter(|(other, _)| *other != at).map(|(_, word)| *word);
             let rest = rest.collect::<Vec<_>>().join(" ");
             let found: Vec<usize> = self
@@ -475,9 +506,11 @@ impl Catalog {
             };
             let needle = needle.as_str();
             let search = needle.split_once('/').map_or(needle, |(_, model)| model.trim()).to_lowercase();
+            let squashed = squash(&search);
+            let (mut lower, mut squashed_title) = (String::new(), String::new());
             matches.sort_by_cached_key(|&index| {
                 let row = &self.rows[index];
-                (tier(row, &search), !row.priority, row.recent, index)
+                (tier(row, &search, &squashed, &mut lower, &mut squashed_title), !row.priority, row.recent, index)
             });
             return matches
                 .into_iter()
