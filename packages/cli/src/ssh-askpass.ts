@@ -1,4 +1,4 @@
-import { NodeSocket } from "@effect/platform-node"
+import { makeNet } from "@effect/platform-node/NodeSocket"
 import { Effect, Schema, Stdio, Stream } from "effect"
 import { Socket } from "effect/socket"
 
@@ -10,7 +10,7 @@ const Port = Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThan(
 export const askpass = Effect.gen(function* () {
   const port = yield* Schema.decodeUnknownEffect(Port)(process.env.OPENCODE_SSH_ASKPASS_PORT)
   const stdio = yield* Stdio.Stdio
-  const socket = yield* NodeSocket.makeNet({ host: "127.0.0.1", port })
+  const socket = yield* makeNet({ host: "127.0.0.1", port })
   const pull = yield* Socket.readerBytes(socket)
   const writer = yield* socket.writer
   yield* writer.write(

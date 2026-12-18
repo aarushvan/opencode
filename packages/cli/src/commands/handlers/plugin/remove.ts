@@ -14,7 +14,7 @@ export default Runtime.handler(
     const global = yield* Global.Service
     const configPath = yield* Effect.promise(() => resolveConfigPath(global.config))
     const server = yield* Effect.promise(() => removePluginConfig(configPath, input.package))
-    const config = yield* Config.Service
+    const config = yield* Config.service
     const info = yield* config.get()
     const tui = configured(info.plugins, input.package)
     if (tui)

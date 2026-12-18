@@ -99,7 +99,7 @@ export default Runtime.handler(Commands, (input) =>
         Effect.forkScoped({ startImmediately: true }),
       )
     preflight.loading()
-    const config = yield* Config.Service
+    const config = yield* Config.service
     const npm = yield* Npm.Service
     const fileSystem = yield* FileSystem.FileSystem
     const runServicePromise = Effect.runPromiseWith(Context.make(FileSystem.FileSystem, fileSystem))

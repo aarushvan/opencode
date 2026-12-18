@@ -37,7 +37,7 @@ export default Runtime.handler(
       return
     }
 
-    const config = yield* Config.Service
+    const config = yield* Config.service
     const info = yield* config.get()
     const previous = yield* Effect.promise(() => configured(info.plugins, input.package))
     yield* config.update((draft) => {

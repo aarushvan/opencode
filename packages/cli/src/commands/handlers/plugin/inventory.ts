@@ -42,7 +42,7 @@ export const inspect = Effect.fn("cli.plugin.inspect")(function* (selected?: str
     ]
   })
 
-  const config = yield* Config.Service
+  const config = yield* Config.service
   const info = yield* config.get()
   const configured = [
     ...new Set(

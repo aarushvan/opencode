@@ -2,7 +2,7 @@ export * as Config from "./config"
 
 import { Global } from "@opencode/util/global"
 import { Flock } from "@opencode/util/flock"
-import { Context, Effect, FileSystem, Layer, Option, Schema } from "effect"
+import { Context, Effect, FileSystem, Layer, Option, Schema, Scope } from "effect"
 import { produce, type Draft } from "immer"
 import { applyEdits, modify, parse, type ParseError } from "jsonc-parser"
 import path from "path"
@@ -117,6 +117,38 @@ export const layer = Layer.effect(
     return Service.of({ path: file, get, update })
   }),
 )
+
+type ServiceCache = WeakMap<FileSystem.FileSystem, WeakMap<Global.Interface, Effect.Effect<Interface>>>
+
+const scoped = new WeakMap<Scope.Scope, ServiceCache>()
+const unscoped: ServiceCache = new WeakMap()
+
+// Build the layer at most once per scope and service context, and only when the caller did not already provide a
+// Config service.
+export const service = Effect.gen(function* () {
+  const provided = yield* Effect.serviceOption(Service)
+  if (Option.isSome(provided)) return provided.value
+  const scope = yield* Effect.serviceOption(Scope.Scope)
+  const fileSystem = yield* FileSystem.FileSystem
+  const global = yield* Global.Service
+  const cache = Option.match(scope, {
+    onNone: () => unscoped,
+    onSome: (current) => getOrCreate(scoped, current, () => new WeakMap()),
+  })
+  const services = getOrCreate(cache, fileSystem, () => new WeakMap())
+  const instance = getOrCreate(services, global, () =>
+    Effect.runSync(Effect.cached(Service.pipe(Effect.provide(layer)))),
+  )
+  return yield* instance
+})
+
+function getOrCreate<K extends object, V>(map: WeakMap<K, V>, key: K, make: () => V) {
+  const existing = map.get(key)
+  if (existing !== undefined) return existing
+  const value = make()
+  map.set(key, value)
+  return value
+}
 
 type Edit = { readonly path: (string | number)[]; readonly value: any }
 

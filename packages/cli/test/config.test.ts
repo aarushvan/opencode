@@ -117,6 +117,53 @@ test("merges inline CLI config content over the global config", async () => {
   }
 })
 
+test("reuses one lazy config service per scope and keeps the last good config", async () => {
+  await using directory = await tmpdir()
+  const file = path.join(directory.path, "cli.json")
+  const config = { experimental: { "client-mcp": true }, mouse: false }
+  await Bun.write(file, JSON.stringify(config))
+
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const first = yield* Config.service
+      const second = yield* Config.service
+      expect(second).toBe(first)
+      expect(yield* first.get()).toEqual(config)
+
+      yield* Effect.promise(() => Bun.write(file, '{"experimental":'))
+      expect(yield* second.get()).toEqual(config)
+    }).pipe(
+      Effect.provide(Global.layerWith({ config: directory.path, state: directory.path })),
+      Effect.provide(NodeFileSystem.layer),
+      Effect.scoped,
+    ),
+  )
+})
+
+test("uses a provided config service instead of building the lazy one", async () => {
+  await using directory = await tmpdir()
+  const provided = {
+    path: "/custom/cli.json",
+    get: () => Effect.succeed({ mouse: false }),
+    update: () => Effect.succeed({ mouse: false }),
+  }
+  const result = await Effect.runPromise(
+    Effect.gen(function* () {
+      const first = yield* Config.service
+      const second = yield* Config.service
+      expect(first).toBe(provided)
+      expect(second).toBe(first)
+      return yield* first.get()
+    }).pipe(
+      Effect.provideService(Config.Service, provided),
+      Effect.provide(Global.layerWith({ config: directory.path, state: directory.path })),
+      Effect.provide(NodeFileSystem.layer),
+    ),
+  )
+
+  expect(result).toEqual({ mouse: false })
+})
+
 test("keeps the last good config during a partial save and applies the next valid edit", async () => {
   await using directory = await tmpdir()
   const service = await run(directory.path, Config.Service)
