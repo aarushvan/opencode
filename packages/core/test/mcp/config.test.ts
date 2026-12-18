@@ -1,6 +1,7 @@
 import { describe, expect } from "bun:test"
 import { McpEvent } from "@opencode/schema/mcp-event"
 import { ConfigMCP } from "@opencode/schema/config/mcp"
+import { Integration } from "@opencode/core/integration"
 import { Mcp } from "@opencode/core/mcp/index"
 import { State } from "@opencode/core/state"
 import { Deferred, Effect, Fiber, Layer, Schema } from "effect"
@@ -63,6 +64,29 @@ describe("MCP config", () => {
 
       yield* place.configure({ servers: { added: local() } })
       expect(yield* until("the removal", names, (list) => !list.includes("fixture"))).toEqual(["added", "extra"])
+    }),
+  )
+
+  it.live("registers the initial servers' integrations in one state update", () =>
+    Effect.gen(function* () {
+      const server = yield* serve({ era: "modern" })
+      const places = yield* world
+      const updated = { count: 0 }
+      const stop = yield* places.bus.listen((event) =>
+        Effect.sync(() => {
+          if (event.type === Integration.Event.Updated.type) updated.count++
+        }),
+      )
+      const servers = Object.fromEntries(
+        ["one", "two", "three"].map((name) => [name, remote(server.url, { oauth: undefined })]),
+      )
+      const place = yield* places.open({ servers, integration: "real" })
+      yield* place.settled("one")
+      yield* stop
+      expect(updated.count).toBe(1)
+      expect((yield* place.integrations.list()).map((item) => item.name)).toEqual(
+        expect.arrayContaining(["one", "two", "three"]),
+      )
     }),
   )
 
