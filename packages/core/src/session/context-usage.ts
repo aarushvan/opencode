@@ -29,6 +29,7 @@ import {
   classifyToolCall,
   estimateTokens,
   isGlobalAgentsPath,
+  previewText,
   promptCharsPerToken,
   routeSystemUpdate,
 } from "./context-usage-classify.js"
@@ -93,7 +94,6 @@ const decodeCodeMode = Schema.decodeUnknownOption(Schema.toCodecJson(CodeModeCat
 const FALLBACK_MODEL: Model.Ref = { providerID: Provider.ID.make("unknown"), id: Model.ID.make("unknown") }
 
 const nonNeg = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0)
-const snip = (s: string, max = 56) => s.replace(/\s+/g, " ").trim().slice(0, max)
 const safeJson = (v: unknown) => {
   try {
     return JSON.stringify(v) ?? ""
@@ -402,7 +402,7 @@ function projectMessages(
           const { s, index } = skills[pi]!
           put("skills", s.name, p.text.length, estimateTokens(p.text.length), msgRef(m.id, { index, name: s.name }))
         } else if (m.text !== "" && pi === skills.length && p.type === "text") {
-          put("chat", snip(m.text) || "User message", p.text.length, estimateTokens(p.text.length), msgRef(m.id))
+          put("chat", previewText(m.text) || "User message", p.text.length, estimateTokens(p.text.length), msgRef(m.id))
         } else if (p.type === "text" && p.text.startsWith("\n\nAttached ")) {
           const hit = pick((f) => f.mime === "text/plain" || f.mime === "application/x-directory", true)
           const chars = p.text.length + (hit && "uri" in hit.file ? (hit.file.bytes ?? 0) : 0)
@@ -411,7 +411,7 @@ function projectMessages(
           const hit = pick((f) => isMediaMime(f.mime), false)
           put(
             "files",
-            hit?.file.name || snip(p.text) || "attachment",
+            hit?.file.name || previewText(p.text) || "attachment",
             p.text.length,
             estimateTokens(p.text.length),
             msgRef(m.id, fileRefOpts(hit)),
@@ -460,7 +460,7 @@ function projectMessages(
       const chars = wired[0]!.content.reduce((s, p) => s + partChars(p), 0)
       makePut(items, `messages[${mi}]`, "user")(
         "shell",
-        snip(m.command, 48) || "shell",
+        previewText(m.command, 48) || "shell",
         chars,
         estimateTokens(chars, 3.5),
         msgRef(m.id),
@@ -515,7 +515,7 @@ function projectMessages(
             role,
           )
           if (p.type === "text") {
-            put("chat", snip(p.text) || "Assistant reply", p.text.length, estimateTokens(p.text.length), {
+            put("chat", previewText(p.text) || "Assistant reply", p.text.length, estimateTokens(p.text.length), {
               kind: "part",
               messageID: m.id,
               index: pi,
@@ -525,7 +525,7 @@ function projectMessages(
               rsnTok > 0 && rsnParts > 0
                 ? Math.floor(rsnTok / rsnParts) + (rsnSeen++ < rsnTok % rsnParts ? 1 : 0)
                 : estimateTokens(p.text.length)
-            put("reasoning", p.text ? snip(p.text) || "Reasoning" : "Encrypted thinking", p.text.length, tok, {
+            put("reasoning", p.text ? previewText(p.text) || "Reasoning" : "Encrypted thinking", p.text.length, tok, {
               kind: "part",
               messageID: m.id,
               index: pi,

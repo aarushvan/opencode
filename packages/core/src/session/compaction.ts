@@ -173,8 +173,6 @@ const OUTPUTS_REMOVED = 2
 const USER_ONLY = 3
 const OMITTED = 4
 const TRANSCRIPT_LEVELS = [0, OUTPUTS_CLIPPED, OUTPUTS_REMOVED, USER_ONLY, OMITTED]
-/** Characters kept, from the start and end, of a cut tool input, tool output, or user message. */
-const TRANSCRIPT_CLIP = 2_000
 const IMAGE_TOKEN_ESTIMATE = 1_500
 const PDF_TOKEN_ESTIMATE = 2_000
 // Gemini spends about 300 tokens a second on video and 32 on audio. A 1 Mbit/s video is about 167 KB of base64 a
@@ -1263,14 +1261,16 @@ const flattenMessage = (message: Message, level: number) => {
     .flatMap((part) => {
       if (part.type === "text") {
         if (!part.text) return []
-        const text = level >= USER_ONLY ? clip(part.text) : part.text
+        const text = level >= USER_ONLY ? SessionRecentText.clipTranscript(part.text) : part.text
         return [`[${message.role === "user" ? "User" : "Assistant"}]: ${text}`]
       }
       if (level >= USER_ONLY) return []
       if (part.type === "media") return [`[${part.media.mediaType} omitted]`]
       if (part.type === "tool-call") {
         const input = JSON.stringify(part.input) ?? ""
-        return [`[Assistant tool call]: ${part.name}(${level >= OUTPUTS_REMOVED ? clip(input) : input})`]
+        return [
+          `[Assistant tool call]: ${part.name}(${level >= OUTPUTS_REMOVED ? SessionRecentText.clipTranscript(input) : input})`,
+        ]
       }
       if (part.type !== "tool-result") return []
       const result = part.result
@@ -1282,19 +1282,9 @@ const flattenMessage = (message: Message, level: number) => {
           : typeof result.value === "string"
             ? result.value
             : (JSON.stringify(result.value) ?? "")
-      return [`[${label}]: ${level >= OUTPUTS_CLIPPED ? clip(output) : output}`]
+      return [`[${label}]: ${level >= OUTPUTS_CLIPPED ? SessionRecentText.clipTranscript(output) : output}`]
     })
     .join("\n")
-}
-
-/** `value` cut to `TRANSCRIPT_CLIP` characters from its start and end, never splitting a surrogate pair. */
-const clip = (value: string) => {
-  if (value.length <= TRANSCRIPT_CLIP) return value
-  const chars = Array.from(value)
-  if (chars.length <= TRANSCRIPT_CLIP) return value
-  const half = TRANSCRIPT_CLIP / 2
-  const omitted = chars.length - TRANSCRIPT_CLIP
-  return `${chars.slice(0, half).join("")}\n[… ${omitted} characters omitted …]\n${chars.slice(-half).join("")}`
 }
 
 /** Keep whole user messages and automation tasks within the token budget, excluding other synthetic context. */

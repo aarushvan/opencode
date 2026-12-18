@@ -12,7 +12,33 @@ const FILE_DIRECT = new Set([...FILE_INNER, "list"])
 const SHELL_TOOLS = new Set(["shell", "bash"])
 const norm = (s: string) => s.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
 const str = (v: unknown) => (typeof v === "string" ? v : "")
-const compact = (s: string, max = 48) => s.replace(/\s+/g, " ").trim().slice(0, max)
+const whitespace = /\s+/y
+const nonWhitespace = /\S+/y
+
+/** Collapses whitespace runs, trims, and keeps the first `max` code units without scanning past the preview. */
+export const previewText = (value: string, max = 56) => {
+  if (max < 0) return value.replace(/\s+/g, " ").trim().slice(0, max)
+  const limit = Math.trunc(max)
+  if (Number.isNaN(limit) || limit <= 0) return ""
+  let out = ""
+  let index = 0
+  whitespace.lastIndex = 0
+  if (whitespace.exec(value)) index = whitespace.lastIndex
+  while (index < value.length && out.length < limit) {
+    nonWhitespace.lastIndex = 0
+    const word = nonWhitespace.exec(value.slice(index, index + (limit - out.length)))
+    if (!word) break
+    index += word[0].length
+    if (out.length > 0) out += " "
+    if (out.length >= limit) break
+    out += word[0].slice(0, limit - out.length)
+    whitespace.lastIndex = index
+    const gap = whitespace.exec(value)
+    if (!gap) break
+    index = whitespace.lastIndex
+  }
+  return out
+}
 
 /** Estimates tokens from chars (4.0 prose default; pass 3.5 for dense code, schemas, or tool I/O). */
 export const estimateTokens = (chars: number, cpt = 4.0) => (chars > 0 ? Math.round(chars / cpt) : 0)
@@ -61,15 +87,16 @@ export function classifyToolCall(
       kinds.add(FILE_INNER.has(inner) ? "files" : SHELL_TOOLS.has(inner) ? "shell" : "other")
     }
     if (kinds.size === 1 && kinds.has("files")) return { cat: "files", label: path || "execute", isCm: false }
-    if (kinds.size === 1 && kinds.has("shell")) return { cat: "shell", label: compact(cmd) || "shell", isCm: false }
+    if (kinds.size === 1 && kinds.has("shell"))
+      return { cat: "shell", label: previewText(cmd, 48) || "shell", isCm: false }
     return { cat: "codemode", label: tool ? `execute (${tool})` : "execute", isCm: true }
   }
   if (name === "skill") return { cat: "skills", label: str(inp?.id) || "skill", isCm: false }
   if (name === "subagent" || name === "task")
-    return { cat: "agents", label: compact(str(inp?.description)) || name, isCm: false }
+    return { cat: "agents", label: previewText(str(inp?.description), 48) || name, isCm: false }
   if (FILE_DIRECT.has(name))
     return { cat: "files", label: str(inp?.path) || str(inp?.filePath) || str(inp?.pattern) || name, isCm: false }
-  if (SHELL_TOOLS.has(name)) return { cat: "shell", label: compact(str(inp?.command)) || "shell", isCm: false }
+  if (SHELL_TOOLS.has(name)) return { cat: "shell", label: previewText(str(inp?.command), 48) || "shell", isCm: false }
   return { cat: "codemode", label: name, isCm: true }
 }
 

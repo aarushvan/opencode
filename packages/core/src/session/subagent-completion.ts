@@ -48,8 +48,22 @@ export const clean = (value: string) => value.replace(/\s+/g, " ").trim()
 
 /** `value` cut to at most `max` characters, ending with an ellipsis when cut, never splitting a surrogate pair. */
 export const truncate = (value: string, max: number) => {
-  const chars = Array.from(value)
-  return chars.length <= max ? value : `${chars.slice(0, max - 1).join("")}…`
+  if (value.length <= max) return value
+  // Non-integer, NaN, zero, and negative budgets keep the exact Array.from slice semantics.
+  if (!Number.isInteger(max) || max <= 0) {
+    const chars = Array.from(value)
+    return chars.length <= max ? value : `${chars.slice(0, max - 1).join("")}…`
+  }
+  let end = 0
+  let cut = 0
+  let kept = 0
+  for (const char of value) {
+    if (kept === max) return `${value.slice(0, cut)}…`
+    if (kept === max - 1) cut = end
+    end += char.length
+    kept++
+  }
+  return value
 }
 
 const STILL_RUNNING = "\n\nBackground work still running:\n"

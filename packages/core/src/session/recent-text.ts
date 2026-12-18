@@ -4,6 +4,51 @@ import type { SessionMessage } from "./message.js"
 import type { SessionStored } from "./stored.js"
 
 const TOOL_OUTPUT_MAX_CHARS = 1_250
+const TRANSCRIPT_CLIP = 2_000
+const SURROGATES = /[\uD800-\uDFFF]/
+
+/**
+ * `value` cut to {@link TRANSCRIPT_CLIP} code points from its start and end, never splitting a surrogate pair. Counts
+ * or scans only what it needs instead of materializing every code point of a large tool output.
+ */
+export const clipTranscript = (value: string) => {
+  if (value.length <= TRANSCRIPT_CLIP) return value
+  const half = TRANSCRIPT_CLIP / 2
+  // Without surrogate code units every code unit is one code point, so the cuts are direct offsets.
+  if (!SURROGATES.test(value))
+    return `${value.slice(0, half)}\n[… ${value.length - TRANSCRIPT_CLIP} characters omitted …]\n${value.slice(-half)}`
+  const count = codePoints(value)
+  if (count <= TRANSCRIPT_CLIP) return value
+  let head = 0
+  let headCount = 0
+  while (headCount < half) {
+    head += pairAt(value, head) ? 2 : 1
+    headCount++
+  }
+  let tail = value.length
+  let tailCount = 0
+  while (tailCount < half) {
+    tail -= pairAt(value, tail - 2) ? 2 : 1
+    tailCount++
+  }
+  return `${value.slice(0, head)}\n[… ${count - TRANSCRIPT_CLIP} characters omitted …]\n${value.slice(tail)}`
+}
+
+const pairAt = (value: string, index: number) => {
+  if (index < 0) return false
+  const high = value.charCodeAt(index)
+  const low = value.charCodeAt(index + 1)
+  return high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff
+}
+
+const codePoints = (value: string) => {
+  let count = 0
+  for (let index = 0; index < value.length; index++) {
+    if (pairAt(value, index)) index++
+    count++
+  }
+  return count
+}
 
 /**
  * The text of the messages a summary compaction kept verbatim. History rebuilds it from `metadata.keepID`;
