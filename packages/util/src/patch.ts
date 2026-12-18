@@ -312,10 +312,11 @@ function isBoundary(line: string) {
 
 function computeReplacements(lines: ReadonlyArray<string>, path: string, chunks: ReadonlyArray<UpdateFileChunk>) {
   const replacements: Array<readonly [start: number, remove: number, insert: ReadonlyArray<string>]> = []
+  const seek = lineSearcher(lines)
   let lineIndex = 0
   for (const chunk of chunks) {
     if (chunk.changeContext) {
-      const context = seek(lines, [chunk.changeContext], lineIndex)
+      const context = seek([chunk.changeContext], lineIndex)
       if (context === -1) throw new Error(`Failed to find context '${chunk.changeContext}' in ${path}`)
       lineIndex = context + 1
     }
@@ -325,11 +326,11 @@ function computeReplacements(lines: ReadonlyArray<string>, path: string, chunks:
     }
     let oldLines = chunk.oldLines
     let newLines = chunk.newLines
-    let found = seek(lines, oldLines, lineIndex, chunk.endOfFile)
+    let found = seek(oldLines, lineIndex, chunk.endOfFile)
     if (found === -1 && oldLines.at(-1) === "") {
       oldLines = oldLines.slice(0, -1)
       if (newLines.at(-1) === "") newLines = newLines.slice(0, -1)
-      found = seek(lines, oldLines, lineIndex, chunk.endOfFile)
+      found = seek(oldLines, lineIndex, chunk.endOfFile)
     }
     if (found === -1 && chunk.oldLines.every((line) => line === "")) {
       const expected =
@@ -343,42 +344,84 @@ function computeReplacements(lines: ReadonlyArray<string>, path: string, chunks:
   return replacements.sort((left, right) => left[0] - right[0])
 }
 
-function seek(lines: ReadonlyArray<string>, pattern: ReadonlyArray<string>, start: number, eof = false) {
-  if (pattern.length === 0) return -1
-  if (eof) {
-    const offset = lines.length - pattern.length
-    if (offset < start) return -1
-    for (const compare of [exact, rstrip, trim, normalized]) {
-      if (matches(lines, pattern, offset, compare)) return offset
+// Each later tier is looser, and a match in an earlier tier anywhere in the remaining file beats a later one.
+const transforms: ReadonlyArray<(value: string) => string> = [
+  (value) => value,
+  (value) => value.trimEnd(),
+  (value) => value.trim(),
+]
+
+// Derived lines are cached across chunks so repeated fallback searches do not re-transform the file. Normalized
+// lines are cached lazily by index because that transform dominates and may only cover the start of the file.
+function lineSearcher(lines: ReadonlyArray<string>) {
+  const derived = new Map<number, ReadonlyArray<string>>()
+  const normalizedLines: Array<string | undefined> = []
+  const variant = (tier: number) => {
+    if (tier === 0) return lines
+    const cached = derived.get(tier)
+    if (cached) return cached
+    const mapped = lines.map(transforms[tier]!)
+    derived.set(tier, mapped)
+    return mapped
+  }
+  const normalizedAt = (index: number) => {
+    const cached = normalizedLines[index]
+    if (cached !== undefined) return cached
+    const value = normalize(lines[index]!.trim())
+    normalizedLines[index] = value
+    return value
+  }
+  const find = (values: ReadonlyArray<string>, expected: ReadonlyArray<string>, start: number) => {
+    const limit = values.length - expected.length
+    const first = expected[0]!
+    for (
+      let offset = values.indexOf(first, start);
+      offset !== -1 && offset <= limit;
+      offset = values.indexOf(first, offset + 1)
+    ) {
+      let index = 1
+      while (index < expected.length && values[offset + index] === expected[index]) index++
+      if (index === expected.length) return offset
     }
     return -1
   }
-  for (const compare of [exact, rstrip, trim, normalized]) {
-    for (let offset = start; offset <= lines.length - pattern.length; offset++) {
-      if (matches(lines, pattern, offset, compare)) return offset
+  const findNormalized = (pattern: ReadonlyArray<string>, start: number) => {
+    const expected = pattern.map((line) => normalize(line.trim()))
+    const limit = lines.length - expected.length
+    for (let offset = start; offset <= limit; offset++) {
+      let index = 0
+      while (index < expected.length && normalizedAt(offset + index) === expected[index]) index++
+      if (index === expected.length) return offset
     }
+    return -1
   }
-  return -1
+  return (pattern: ReadonlyArray<string>, start: number, eof = false) => {
+    if (pattern.length === 0) return -1
+    if (eof) {
+      const offset = lines.length - pattern.length
+      if (offset < start) return -1
+      for (let tier = 0; tier < transforms.length; tier++) {
+        const values = variant(tier)
+        const expected = tier === 0 ? pattern : pattern.map(transforms[tier]!)
+        if (expected.every((line, index) => values[offset + index] === line)) return offset
+      }
+      return pattern.every((line, index) => normalizedAt(offset + index) === normalize(line.trim())) ? offset : -1
+    }
+    for (let tier = 0; tier < transforms.length; tier++) {
+      const found = find(variant(tier), tier === 0 ? pattern : pattern.map(transforms[tier]!), start)
+      if (found !== -1) return found
+    }
+    return findNormalized(pattern, start)
+  }
 }
 
-function matches(
-  lines: ReadonlyArray<string>,
-  pattern: ReadonlyArray<string>,
-  offset: number,
-  compare: (left: string, right: string) => boolean,
-) {
-  return pattern.every((line, index) => compare(lines[offset + index]!, line))
-}
-
-const exact = (left: string, right: string) => left === right
-const rstrip = (left: string, right: string) => left.trimEnd() === right.trimEnd()
-const trim = (left: string, right: string) => left.trim() === right.trim()
-const normalized = (left: string, right: string) => normalize(left.trim()) === normalize(right.trim())
 const normalize = (value: string) =>
-  value
-    .normalize("NFC")
-    .replace(/[‘’‚‛]/g, "'")
-    .replace(/[“”„‟]/g, '"')
-    .replace(/[‐‑‒–—―−]/g, "-")
-    .replace(/[\u00A0\u2002-\u200A\u202F\u205F\u3000]/g, " ")
+  /^[\x00-\x7F]*$/.test(value)
+    ? value
+    : value
+        .normalize("NFC")
+        .replace(/[‘’‚‛]/g, "'")
+        .replace(/[“”„‟]/g, '"')
+        .replace(/[‐‑‒–—―−]/g, "-")
+        .replace(/[\u00A0\u2002-\u200A\u202F\u205F\u3000]/g, " ")
 const stripHeredoc = (input: string) => input.match(/^(?:cat\s+)?<<(['"]?)(\w+)\1\s*\n([\s\S]*?)\n\2\s*$/)?.[3] ?? input
