@@ -54,6 +54,13 @@ const unsupportedExperimental = [
 const unsupportedProvider = ["id", "whitelist", "blacklist"] as const
 const unsupportedModel = ["release_date", "attachment", "reasoning", "temperature", "experimental"] as const
 const LegacyAutoupdate = Schema.Literals([true, false, "notify"])
+// Re-encoding only changes decoded values for schemas that canonicalize transformed fields, such as durations
+// (`"4 minutes"` becomes `"240000 millis"`). Every other config schema encodes as a passthrough of its decoded value,
+// which `plain` already reduces to its canonical encoded form.
+const canonicalizingSchemas: ReadonlySet<object> = new Set([
+  Info.fields.warming,
+  ConfigExperimental.Info.fields.location_idle_timeout,
+])
 
 export function normalize(input: unknown): Result {
   if (!isRecord(input))
@@ -761,13 +768,6 @@ function decodeOption<S extends Schema.Codec<unknown, unknown, never, never>>(sc
   return Schema.decodeUnknownOption(schema, options)(value)
 }
 
-/** Decode and re-encode so downstream config sees the canonical shape. */
-function roundTrip<S extends Schema.Codec<unknown, unknown, never, never>>(schema: S, value: unknown) {
-  return decodeOption(schema, value).pipe(
-    Option.flatMap((decoded) => Schema.encodeUnknownOption(schema, options)(decoded)),
-  )
-}
-
 function decodeValue<S extends Schema.Codec<unknown, unknown, never, never>>(
   schema: S,
   value: unknown,
@@ -786,22 +786,41 @@ function decodeEncoded<S extends Schema.Codec<unknown, unknown, never, never>>(
   path: string[],
   diagnostics: Diagnostic[],
 ) {
-  const encoded = roundTrip(schema, value)
+  const decoded = decodeOption(schema, value)
+  if (Option.isNone(decoded)) {
+    invalid(path, diagnostics)
+    return undefined
+  }
+  if (!canonicalizingSchemas.has(schema)) return plain(decoded.value)
+  const encoded = Schema.encodeUnknownOption(schema, options)(decoded.value)
   if (Option.isSome(encoded)) return plain(encoded.value)
   invalid(path, diagnostics)
   return undefined
 }
 
 function canonical<S extends Schema.Codec<unknown, unknown, never, never>>(schema: S, value: unknown) {
-  return plain(Option.getOrThrow(roundTrip(schema, plain(value))))
+  return plain(Option.getOrThrow(decodeOption(schema, plain(value))))
 }
 
 function plain(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(plain)
   if (!isRecord(value)) return value
-  return Object.fromEntries(
-    Object.entries(value).flatMap(([key, item]) => (item === undefined ? [] : [[key, plain(item)]])),
-  )
+  const result: Record<string, unknown> = {}
+  for (const key of Object.keys(value)) {
+    const item = value[key]
+    if (item === undefined) continue
+    if (key === "__proto__") {
+      Object.defineProperty(result, key, {
+        value: plain(item),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      })
+      continue
+    }
+    result[key] = plain(item)
+  }
+  return result
 }
 
 function mergeMap(
