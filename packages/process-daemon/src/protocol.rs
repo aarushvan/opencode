@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -267,13 +267,18 @@ pub fn read_envelope(reader: impl Read) -> Result<(String, Result<Request, Strin
 }
 
 pub fn write_frame(mut writer: impl Write, value: &impl Serialize) -> Result<()> {
-    let payload = serde_json::to_vec(value)?;
-    if payload.len() > MAX_FRAME_BYTES {
+    // Reserve the length prefix in the same buffer so the whole frame leaves in
+    // one write instead of a header write followed by a payload write.
+    let mut frame = Vec::with_capacity(132);
+    frame.extend_from_slice(&[0; 4]);
+    serde_json::to_writer(&mut frame, value)?;
+    let length = frame.len() - 4;
+    if length > MAX_FRAME_BYTES {
         bail!("frame exceeds {MAX_FRAME_BYTES} byte limit");
     }
-    let length = u32::try_from(payload.len()).context("frame length exceeds u32")?;
-    writer.write_all(&length.to_be_bytes())?;
-    writer.write_all(&payload)?;
+    let length = u32::try_from(length).context("frame length exceeds u32")?;
+    frame[..4].copy_from_slice(&length.to_be_bytes());
+    writer.write_all(&frame)?;
     writer.flush()?;
     Ok(())
 }
@@ -292,12 +297,35 @@ pub fn write_output_frame(
         bail!("frame exceeds {MAX_FRAME_BYTES} byte limit");
     }
     let length = u32::try_from(payload_len).context("frame length exceeds u32")?;
-    writer.write_all(&length.to_be_bytes())?;
-    writer.write_all(&[OUTPUT_FRAME_TAG])?;
-    writer.write_all(&start.to_be_bytes())?;
-    writer.write_all(&end.to_be_bytes())?;
-    writer.write_all(bytes)?;
+    let mut header = [0; 21];
+    header[..4].copy_from_slice(&length.to_be_bytes());
+    header[4] = OUTPUT_FRAME_TAG;
+    header[5..13].copy_from_slice(&start.to_be_bytes());
+    header[13..21].copy_from_slice(&end.to_be_bytes());
+    write_two(&mut writer, &header, bytes)?;
     writer.flush()?;
+    Ok(())
+}
+
+/// Writes two buffers in one vectored call when the writer supports it, and
+/// loops over partial writes. Writers without vectored support fall back to
+/// writing the buffers one after the other.
+fn write_two(writer: &mut impl Write, first: &[u8], second: &[u8]) -> io::Result<()> {
+    let mut first = first;
+    let mut second = second;
+    while !first.is_empty() || !second.is_empty() {
+        let bufs = [IoSlice::new(first), IoSlice::new(second)];
+        let written = match writer.write_vectored(&bufs) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => written,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let take = written.min(first.len());
+        first = &first[take..];
+        let take = (written - take).min(second.len());
+        second = &second[take..];
+    }
     Ok(())
 }
 
@@ -312,7 +340,7 @@ pub enum SubscriptionEvent {
 }
 
 pub fn read_subscription_event(mut reader: impl Read) -> Result<SubscriptionEvent> {
-    let payload = read_payload(&mut reader)?;
+    let mut payload = read_payload(&mut reader)?;
     if payload.first() != Some(&OUTPUT_FRAME_TAG) {
         return serde_json::from_slice(&payload)
             .map(Box::new)
@@ -322,10 +350,16 @@ pub fn read_subscription_event(mut reader: impl Read) -> Result<SubscriptionEven
     if payload.len() < 17 {
         bail!("invalid output frame");
     }
+    let start = u64::from_be_bytes(payload[1..9].try_into().expect("fixed start offset"));
+    let end = u64::from_be_bytes(payload[9..17].try_into().expect("fixed end offset"));
+    // Drop the frame header in place instead of copying the bytes into a
+    // second allocation on every streamed output frame.
+    payload.copy_within(17.., 0);
+    payload.truncate(payload.len() - 17);
     Ok(SubscriptionEvent::Output {
-        start: u64::from_be_bytes(payload[1..9].try_into().expect("fixed start offset")),
-        end: u64::from_be_bytes(payload[9..17].try_into().expect("fixed end offset")),
-        bytes: payload[17..].to_vec(),
+        start,
+        end,
+        bytes: payload,
     })
 }
 
@@ -580,6 +614,99 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    struct ChunkedWriter {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+
+    impl Write for ChunkedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let length = bytes.len().min(self.limit);
+            self.bytes.extend_from_slice(&bytes[..length]);
+            Ok(length)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn frames_round_trip_exactly_through_partial_writes() {
+        let value = json!({"type": "ok"});
+        let payload = serde_json::to_vec(&value).unwrap();
+        let mut expected = (payload.len() as u32).to_be_bytes().to_vec();
+        expected.extend_from_slice(&payload);
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &value).unwrap();
+        assert_eq!(frame, expected);
+        let mut chunked = ChunkedWriter {
+            bytes: Vec::new(),
+            limit: 1,
+        };
+        write_frame(&mut chunked, &value).unwrap();
+        assert_eq!(chunked.bytes, expected);
+
+        let mut expected = (22u32).to_be_bytes().to_vec();
+        expected.extend_from_slice(&[OUTPUT_FRAME_TAG]);
+        expected.extend_from_slice(&7u64.to_be_bytes());
+        expected.extend_from_slice(&12u64.to_be_bytes());
+        expected.extend_from_slice(b"hello");
+        let mut frame = Vec::new();
+        write_output_frame(&mut frame, 7, 12, b"hello").unwrap();
+        assert_eq!(frame, expected);
+        let mut chunked = ChunkedWriter {
+            bytes: Vec::new(),
+            limit: 3,
+        };
+        write_output_frame(&mut chunked, 7, 12, b"hello").unwrap();
+        assert_eq!(chunked.bytes, expected);
+        let mut reader = frame.as_slice();
+        match read_subscription_event(&mut reader).unwrap() {
+            SubscriptionEvent::Output { start, end, bytes } => {
+                assert_eq!((start, end), (7, 12));
+                assert_eq!(bytes, b"hello");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(reader.is_empty());
+
+        let mut frame = Vec::new();
+        write_output_frame(&mut frame, 0, 0, b"").unwrap();
+        assert_eq!(frame.len(), 21);
+        assert_eq!(&frame[..4], &17u32.to_be_bytes());
+        let mut reader = frame.as_slice();
+        assert!(matches!(
+            read_subscription_event(&mut reader).unwrap(),
+            SubscriptionEvent::Output { start: 0, end: 0, bytes } if bytes.is_empty()
+        ));
+
+        struct InterruptedWriter {
+            bytes: Vec<u8>,
+            calls: usize,
+        }
+        impl Write for InterruptedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls % 2 == 1 {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                let n = buf.len().min(4);
+                self.bytes.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut interrupted = InterruptedWriter {
+            bytes: Vec::new(),
+            calls: 0,
+        };
+        write_output_frame(&mut interrupted, 7, 12, b"hello").unwrap();
+        assert_eq!(interrupted.bytes, expected);
     }
 
     #[test]
