@@ -61,6 +61,7 @@ const findLineOccurrences = (content: string, search: string) => {
   const trailingNewline = search.endsWith("\n")
   const expected = search.split("\n")
   if (trailingNewline) expected.pop()
+  const wanted = expected.map((line) => normalizeForMatch(line.trimEnd()))
   const lines = [...content.matchAll(/[^\n]*(?:\n|$)/g)]
     .filter((match) => match[0] !== "")
     .map((match) => {
@@ -69,28 +70,20 @@ const findLineOccurrences = (content: string, search: string) => {
       return {
         start: match.index,
         end: match.index + match[0].length,
-        text,
+        normalized: normalizeForMatch(text.trimEnd()),
         contentEnd: match.index + text.length - (text.endsWith("\r") ? 1 : 0),
         newline,
       }
     })
-  const candidates = lines.flatMap((line, index) => {
-    const actual = lines.slice(index, index + expected.length)
-    if (actual.length !== expected.length) return []
-    if (
-      !actual.every(
-        (item, lineIndex) =>
-          normalizeForMatch(item.text.trimEnd()) === normalizeForMatch(expected[lineIndex].trimEnd()),
-      )
-    )
-      return []
-    const last = actual.at(-1)!
-    if (trailingNewline && !last.newline) return []
-    return [{ start: line.start, end: trailingNewline ? last.end : last.contentEnd }]
-  })
-  return candidates.reduce<Match[]>((result, candidate) => {
-    if (result.some((match) => match.end > candidate.start && match.start < candidate.end)) return result
-    result.push(candidate)
+  return lines.reduce<Match[]>((result, line, index) => {
+    if (line.normalized !== wanted[0]) return result
+    if (!wanted.every((value, offset) => lines[index + offset]?.normalized === value)) return result
+    const last = lines[index + wanted.length - 1]
+    if (trailingNewline && !last.newline) return result
+    // Candidates are ordered by start, so only the last kept match can overlap the next candidate.
+    const previous = result.at(-1)
+    if (previous && previous.end > line.start) return result
+    result.push({ start: line.start, end: trailingNewline ? last.end : last.contentEnd })
     return result
   }, [])
 }
