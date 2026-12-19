@@ -79,12 +79,22 @@ const ripgrepLayer = Layer.effect(
         onEntry: (entry) =>
           Effect.sync(() => {
             next.files.set(entry.path, previous.files.get(entry.path) ?? fuzzysort.prepare(entry.path))
-            const parts = entry.path.split("/")
-            parts.slice(0, -1).forEach((_, offset) => {
-              const directory = parts.slice(0, offset + 1).join("/") + sep
-              if (!next.directories.has(directory))
-                next.directories.set(directory, previous.directories.get(directory) ?? fuzzysort.prepare(directory))
-            })
+            // Directories are registered with all their ancestors, so the first existing parent means
+            // every shallower ancestor is already indexed. Collect deepest-first, insert shallow-first
+            // to keep the original insertion order.
+            const missing: string[] = []
+            for (
+              let end = entry.path.lastIndexOf("/");
+              end !== -1;
+              end = end > 0 ? entry.path.lastIndexOf("/", end - 1) : -1
+            ) {
+              const directory = entry.path.slice(0, end) + sep
+              if (next.directories.has(directory)) break
+              missing.push(directory)
+            }
+            for (const directory of missing.reverse()) {
+              next.directories.set(directory, previous.directories.get(directory) ?? fuzzysort.prepare(directory))
+            }
           }),
       })
       index = next
