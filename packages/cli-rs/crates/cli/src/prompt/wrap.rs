@@ -20,11 +20,17 @@ static CODE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:\[(?P<code>\d+)m|\]8;;(?P<uri>.*)\x07)").expect("the SGR pattern is valid"));
 
 pub fn strip(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['\x1b', '\u{9b}']) {
+        return std::borrow::Cow::Borrowed(text);
+    }
     ANSI.replace_all(text, "")
 }
 
 /// Terminal columns of `text` without its escape sequences. Control characters take none.
 pub fn width(text: &str) -> usize {
+    if !text.contains(['\x1b', '\u{9b}']) {
+        return text.chars().map(|char| char.width().unwrap_or(0)).sum();
+    }
     strip(text).chars().map(|char| char.width().unwrap_or(0)).sum()
 }
 
@@ -40,13 +46,26 @@ fn exec(line: &str, columns: usize) -> String {
         return String::new();
     }
     let mut rows = vec![String::new()];
+    // Visible width of the last row. An ANSI sequence never contains an ASCII space, so a word added
+    // after a space adds its own width and a space; re-measuring the row for every word made wrapping
+    // quadratic in the line length.
+    let mut last_width = 0usize;
     for (index, word) in line.split(' ').enumerate() {
         let last = rows.last_mut().expect("rows is never empty");
-        *last = last.trim_start().to_string();
-        let mut length = width(last);
+        let trimmed = last.trim_start();
+        if trimmed.len() != last.len() {
+            let cut = last.len() - trimmed.len();
+            last_width -= width(&last[..cut]);
+            last.drain(..cut);
+        }
+        let mut length = last_width;
+        let mut separated = false;
         if index != 0 && length > 0 {
+            let last = rows.last_mut().expect("rows is never empty");
             last.push(' ');
             length += 1;
+            last_width = length;
+            separated = true;
         }
         let size = width(word);
         if size > columns {
@@ -58,14 +77,27 @@ fn exec(line: &str, columns: usize) -> String {
                 rows.push(String::new());
             }
             wrap_word(&mut rows, word, columns as usize);
+            last_width = width(rows.last().expect("rows is never empty"));
             continue;
         }
+        let mut fresh = false;
         if length + size > columns && length > 0 && size > 0 {
             rows.push(String::new());
+            fresh = true;
         }
-        rows.last_mut().expect("rows is never empty").push_str(word);
+        let last = rows.last_mut().expect("rows is never empty");
+        let was_empty = last.is_empty();
+        last.push_str(word);
+        last_width = if fresh || was_empty {
+            size
+        } else if separated {
+            last_width + size
+        } else {
+            // Without the space boundary a sequence can complete across the join; measure the row.
+            width(last)
+        };
     }
-    let pre: Vec<char> = rows.iter().map(|row| trim_end(row)).collect::<Vec<_>>().join("\n").chars().collect();
+    let pre: String = rows.iter().map(|row| trim_end(row)).collect::<Vec<_>>().join("\n");
     reopen_codes(&pre)
 }
 
@@ -84,7 +116,7 @@ fn wrap_word(rows: &mut Vec<String>, word: &str, columns: usize) {
         }
         if char == '\x1b' || char == '\u{9b}' {
             escape = true;
-            link = chars[index + 1..].iter().collect::<String>().starts_with("]8;;");
+            link = chars.get(index + 1..).is_some_and(|rest| rest.starts_with(&[']', '8', ';', ';']));
         }
         if escape {
             if link {
@@ -120,15 +152,15 @@ fn trim_end(row: &str) -> String {
 }
 
 /// Closes the open color or link before each row break and reopens it after, as `wrap-ansi` does.
-fn reopen_codes(pre: &[char]) -> String {
+fn reopen_codes(pre: &str) -> String {
     let mut result = String::new();
     let mut code: Option<u32> = None;
     let mut url: Option<String> = None;
-    for (index, &char) in pre.iter().enumerate() {
+    for (index, char) in pre.char_indices() {
         result.push(char);
         if char == '\x1b' || char == '\u{9b}' {
-            let rest: String = pre[index..].iter().collect();
-            if let Some(found) = CODE.captures(&rest) {
+            let rest = &pre[index..];
+            if let Some(found) = CODE.captures(rest) {
                 if let Some(value) = found.name("code") {
                     code = value.as_str().parse().ok().filter(|value| *value != 39);
                 } else if let Some(value) = found.name("uri") {
@@ -137,7 +169,8 @@ fn reopen_codes(pre: &[char]) -> String {
             }
         }
         let close = code.and_then(close_code);
-        if pre.get(index + 1) == Some(&'\n') {
+        let next = &pre[index + char.len_utf8()..];
+        if next.starts_with('\n') {
             if url.is_some() {
                 result.push_str("\x1b]8;;\x07");
             }
