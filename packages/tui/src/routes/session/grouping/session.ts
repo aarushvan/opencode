@@ -148,16 +148,69 @@ export function completePrevious(rows: SessionRow[], index = rows.length) {
 
 /** Part references for an existing production subgroup, not a flat timeline. */
 export function groupRefs(row: SessionGroup, includePending = false): PartRef[] {
-  const pending = !includePending && (row.kind === "exploration" || row.kind === "activity") ? row.pending : []
-  const visit = (nodes: readonly GroupNode<SessionEntry, GroupKind>[]): PartRef[] =>
-    nodes.flatMap((node) => {
-      if (node.type === "group") return visit(node.children)
-      if (node.entry.type !== "part") return []
-      const ref = node.entry.ref
-      if (pending.some((item) => item.messageID === ref.messageID && item.partID === ref.partID)) return []
-      return [ref]
-    })
-  return visit(row.children)
+  const pending = pendingRefs(row, includePending)
+  const refs: PartRef[] = []
+  visitPartRefs(row.children, (ref) => {
+    if (!isPendingRef(pending, ref)) refs.push(ref)
+  })
+  return refs
+}
+
+/** Whether `ref` appears in the group's subtree; pending refs match only with `includePending`. */
+export function groupHasPart(row: SessionGroup, ref: PartRef, includePending = false) {
+  return containsPart(row.children, ref, pendingRefs(row, includePending))
+}
+
+/** First part reference in the group's subtree that is not pending. */
+export function groupFirstRef(row: SessionGroup): PartRef | undefined {
+  return firstPartRef(row.children, pendingRefs(row, false))
+}
+
+function pendingRefs(row: SessionGroup, includePending: boolean): readonly PartRef[] {
+  if (includePending || (row.kind !== "exploration" && row.kind !== "activity")) return []
+  return row.pending
+}
+
+function isPendingRef(pending: readonly PartRef[], ref: PartRef) {
+  return pending.some((item) => item.messageID === ref.messageID && item.partID === ref.partID)
+}
+
+function visitPartRefs(nodes: readonly GroupNode<SessionEntry, GroupKind>[], visit: (ref: PartRef) => void) {
+  nodes.forEach((node) => {
+    if (node.type === "group") {
+      visitPartRefs(node.children, visit)
+      return
+    }
+    if (node.entry.type === "part") visit(node.entry.ref)
+  })
+}
+
+function containsPart(
+  nodes: readonly GroupNode<SessionEntry, GroupKind>[],
+  ref: PartRef,
+  pending: readonly PartRef[],
+): boolean {
+  return nodes.some((node) => {
+    if (node.type === "group") return containsPart(node.children, ref, pending)
+    if (node.entry.type !== "part") return false
+    const item = node.entry.ref
+    return item.messageID === ref.messageID && item.partID === ref.partID && !isPendingRef(pending, item)
+  })
+}
+
+function firstPartRef(
+  nodes: readonly GroupNode<SessionEntry, GroupKind>[],
+  pending: readonly PartRef[],
+): PartRef | undefined {
+  for (const node of nodes) {
+    if (node.type === "group") {
+      const ref = firstPartRef(node.children, pending)
+      if (ref) return ref
+      continue
+    }
+    if (node.entry.type !== "part") continue
+    if (!isPendingRef(pending, node.entry.ref)) return node.entry.ref
+  }
 }
 
 export function partitionPending(rows: SessionRow[], pending: Set<string>) {
@@ -171,7 +224,11 @@ export function partitionPending(rows: SessionRow[], pending: Set<string>) {
         node.type === "entry" && node.entry.type === "part" && pending.has(node.entry.ref.partID)
       row.children = [...row.children.filter((node) => !blocked(node)), ...row.children.filter(blocked)]
     }
-    row.pending = groupRefs(row, true).filter((ref) => pending.has(ref.partID))
+    const refs: PartRef[] = []
+    visitPartRefs(row.children, (ref) => {
+      if (pending.has(ref.partID)) refs.push(ref)
+    })
+    row.pending = refs
   })
 }
 
@@ -179,6 +236,6 @@ export function hasPart(rows: SessionRow[], ref: PartRef) {
   return rows.some((row) => {
     if (row.type === "part") return row.ref.messageID === ref.messageID && row.ref.partID === ref.partID
     if (row.type !== "group") return false
-    return groupRefs(row, true).some((item) => item.messageID === ref.messageID && item.partID === ref.partID)
+    return groupHasPart(row, ref, true)
   })
 }

@@ -7,8 +7,8 @@ import { useClient } from "../../context/client"
 import {
   append,
   completePrevious,
-  groupRefs,
-  hasPart,
+  groupFirstRef,
+  groupHasPart,
   messagePath,
   partitionPending,
   partPath,
@@ -17,6 +17,7 @@ import {
   type CacheUsage,
   type PartRef,
   type ProjectionEntry,
+  type SessionNode,
   type SessionRow,
   type Verbosity,
   defaultVerbosity,
@@ -57,6 +58,32 @@ export function createSessionRows(
   const revertBoundary = () => data.session.get(sessionID())?.revert?.messageID
   const turnTokens = () => Boolean(config.data.debug?.turn_tokens)
   const verbosity = () => config.data.session?.verbosity ?? defaultVerbosity
+  // Streaming deltas for an existing part must not scan the grouping tree on every event.
+  const parts = new Map<string, Set<string>>()
+  const rememberPart = (ref: PartRef) => {
+    const partIDs = parts.get(ref.messageID)
+    if (partIDs) {
+      partIDs.add(ref.partID)
+      return
+    }
+    parts.set(ref.messageID, new Set([ref.partID]))
+  }
+  const rememberGroup = (nodes: readonly SessionNode[]) => {
+    nodes.forEach((node) => {
+      if (node.type === "group") {
+        rememberGroup(node.children)
+        return
+      }
+      if (node.entry.type === "part") rememberPart(node.entry.ref)
+    })
+  }
+  const rememberParts = (items: readonly SessionRow[]) => {
+    parts.clear()
+    items.forEach((row) => {
+      if (row.type === "part") rememberPart(row.ref)
+      if (row.type === "group") rememberGroup(row.children)
+    })
+  }
 
   function reduce() {
     const messages = data.session.message.list(sessionID())
@@ -93,6 +120,8 @@ export function createSessionRows(
   // Rows inserted live carry no key, so key the current rows too before matching.
   function rebuild() {
     const before = rows.length
+    const next = reduce().map((row) => ({ ...row, key: rowKey(row) }))
+    rememberParts(next)
     batch(() => {
       setRows(
         produce((draft) => {
@@ -101,12 +130,7 @@ export function createSessionRows(
           })
         }),
       )
-      setRows(
-        reconcile(
-          reduce().map((row) => ({ ...row, key: rowKey(row) })),
-          { key: "key" },
-        ),
-      )
+      setRows(reconcile(next, { key: "key" }))
       onRebuilt?.(rows.length - before)
     })
   }
@@ -210,23 +234,24 @@ export function createSessionRows(
       }),
     )
 
-  const appendPart = (ref: PartRef, part: AppendPart) =>
+  const appendPart = (ref: PartRef, part: AppendPart) => {
+    if (parts.get(ref.messageID)?.has(ref.partID)) {
+      if (part.type !== "reasoning" || part.time?.completed === undefined) return
+      setRows(
+        produce((draft) => {
+          const row = draft.find((row) => row.type === "group" && row.kind === "reasoning" && groupHasPart(row, ref))
+          if (row?.type === "group" && row.kind === "reasoning") row.completed = true
+        }),
+      )
+      return
+    }
     setRows(
       produce((draft) => {
-        if (!hasPart(draft, ref)) {
-          append(draft, ref, part, queuedStart(draft), verbosity())
-          return
-        }
-        if (part.type !== "reasoning" || part.time?.completed === undefined) return
-        const row = draft.find(
-          (row) =>
-            row.type === "group" &&
-            row.kind === "reasoning" &&
-            groupRefs(row).some((item) => item.messageID === ref.messageID && item.partID === ref.partID),
-        )
-        if (row?.type === "group" && row.kind === "reasoning") row.completed = true
+        append(draft, ref, part, queuedStart(draft), verbosity())
       }),
     )
+    rememberPart(ref)
+  }
 
   const appendFooter = (messageID: string) =>
     setRows(
@@ -480,7 +505,7 @@ function rowBoundaryMessageID(row: SessionRow, messages: Map<string, SessionMess
     row.type === "part"
       ? row.ref.messageID
       : row.type === "group"
-        ? groupRefs(row)[0]?.messageID
+        ? groupFirstRef(row)?.messageID
         : row.type === "assistant-footer"
           ? row.messageID
           : row.type === "turn-usage"

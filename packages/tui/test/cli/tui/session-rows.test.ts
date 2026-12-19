@@ -3,6 +3,7 @@ import type { SessionMessageAssistant, SessionMessageInfo } from "@opencode/clie
 import { createMemo, createRoot } from "solid-js"
 import { createStore } from "solid-js/store"
 import { SessionTurn } from "@opencode/util/session-turn"
+import { partitionPending } from "../../../src/routes/session/grouping/session"
 import {
   cacheReuseDrop,
   messageBoundaryIDs,
@@ -196,6 +197,17 @@ test("assigns assistant boundaries to the first rendered row instead of the firs
   const rows = reduceSessionRows(messages)
 
   expect(messageBoundaryIDs(rows, messages)).toEqual(["user-1", "assistant-1", undefined, undefined])
+})
+
+test("skips pending tools when assigning a grouped boundary", () => {
+  const messages: SessionMessageInfo[] = [
+    assistant("assistant-1", [{ type: "tool", id: "read-1", name: "read", state: pending(), time: { created: 2 } }]),
+    assistant("assistant-2", [{ type: "tool", id: "read-2", name: "read", state: pending(), time: { created: 3 } }]),
+  ]
+  const rows = reduceSessionRows(messages)
+  partitionPending(rows, new Set(["read-1"]))
+
+  expect(messageBoundaryIDs(rows, messages)).toEqual(["assistant-2"])
 })
 
 test("assigns stable IDs to tool rows for direct navigation", () => {
